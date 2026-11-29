@@ -60,6 +60,10 @@ async function httpJson(url, opts) {
 // Live retry state from the proxy's /status, read by the composer pill. One
 // signal for every window, refreshed once a second.
 const [proxyStatus, setProxyStatus] = createSignal(null);
+// Last fetched panel snapshots cached at module scope so switching sessions
+// (which mounts a fresh panel DOM before the first refresh settles) renders
+// immediately with current data instead of showing "…" / empty tables for 5s+.
+const panelCache = { data: null, sessions: [], keys: [], pins: {}, slots: {}, overflowActive: {}, catalog: null, catalogDue: 0 };
 
 const WINDOWS = ["24u", "24h", "7d", "30d", "all"];
 
@@ -527,8 +531,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   unused.append(unusedHeading, tools, catalogNote, unusedList);
   root.appendChild(unused);
 
-  let catalog = null;
-  let catalogDue = 0;
+  let catalog = panelCache.catalog;
+  let catalogDue = panelCache.catalogDue;
   let catalogError = false;
   let usedIds = null;
   let lastList = "";
@@ -567,10 +571,12 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     setSyncing(true);
     try {
       catalog = await syncModels();
+      panelCache.catalog = catalog;
       catalogError = false;
     } catch { catalogError = true; }
     finally {
       catalogDue = Date.now() + (catalogError ? 60000 : 15 * 60000);
+      panelCache.catalogDue = catalogDue;
       setSyncing(false);
       if (!catalogAbort.signal.aborted) showUnused();
     }
@@ -583,7 +589,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   // ---- sessions ------------------------------------------------------------
   // Who is using which key right now. One session is glued to one key, so this is
   // also the answer to "which key is busy".
-  let sessions = [];
+  let sessions = panelCache.sessions;
   const sessionsBox = document.createElement("div");
   sessionsBox.style.cssText = "border-top:" + BORDER + ";padding-top:10px;display:flex;flex-direction:column;gap:6px";
   const sessionsHead = document.createElement("div");
@@ -996,8 +1002,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   // ---- keys ---------------------------------------------------------------
   // The gateway meters each key separately, so a second key is a second set of
   // per-model windows. Stored next to the plugin, never in opencode.json.
-  let keys = [];
-  let pins = {};
+  let keys = panelCache.keys;
+  let pins = panelCache.pins;
   const keysUrl = endpoint.replace(/\/usage\/?$/, "/keys");
   const keyBox = document.createElement("div");
   keyBox.style.cssText = "border-top:" + BORDER + ";padding-top:10px;display:flex;flex-direction:column;gap:6px";
@@ -1205,6 +1211,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       const j = await panel.keysUpdate(payload);
       keys = j.keys || [];
       pins = j.pins || {};
+      panelCache.keys = keys;
+      panelCache.pins = pins;
       keySig = JSON.stringify([keys, pins, sessionId()]);
       renderKeys();
       keyNote.textContent = "saved to keys.json - each session sticks to one key";
@@ -1215,12 +1223,12 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
 
   renderKeys();
 
-  let data = null;
+  let data = panelCache.data;
   let error = null;
   // Live slot usage per model: used requests in the current window vs the cap.
-  let slots = {};
+  let slots = panelCache.slots;
   // model -> { count, from[] } for overflow traffic in flight (from /status).
-  let overflowActive = {};
+  let overflowActive = panelCache.overflowActive;
 
   function slotCell(el, name) {
     const s = slots[name];
@@ -1385,40 +1393,43 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   }
 
   let inFlight = false;
-  async function refresh() {
-    // Skip fetching/painting into a detached DOM, but never permanently stop
-    // the timer over this: the panel registration below sets mobile.cached,
-    // so OpenCode keeps this instance around across tab switches instead of
-    // disposing it - root.isConnected legitimately goes false then true again
-    // as the user switches away and back. A timer killed here would never
-    // restart, silently freezing the panel at whatever it last showed with no
-    // error, for good, the next time the user reopens the tab. Only a real
-    // unmount should stop polling; that's onCleanup below, not this.
-    if (!root.isConnected) return;
+  async function refresh(initial = false) {
+    // On the initial call from buildPanel(), Solid hasn't attached `root` to
+    // the document yet (`root.isConnected` is false until render() returns).
+    // Skipping that call used to force the panel to sit empty/stale for a full
+    // `refreshMs` (5s) interval every time a session mounted. Only skip later
+    // interval ticks while the panel is hidden/detached, and never kill the
+    // timer (mobile.cached keeps the instance alive across tab switches).
+    if (!initial && !root.isConnected) return;
     if (inFlight) return;
     if (Date.now() >= catalogDue) void syncCatalog();
     inFlight = true;
     setRefreshing(true);
     try {
-      // usage failing is fatal (shows "proxy offline"); status/keys failing is
-      // soft, same fault-tolerance as the raw fetches this replaced.
-      const [usageResult, statusResult, keysResult] = await Promise.allSettled([
+      // Reuse the live `proxyStatus()` signal if it was just fetched instead
+      // of issuing a duplicate `panel.status()` RPC on every refresh.
+      const liveStatus = proxyStatus();
+      const [usageResult, keysResult, statusResult] = await Promise.allSettled([
         panel.usage({}),
-        panel.status({}),
         panel.keysList({}),
+        liveStatus ? Promise.resolve(liveStatus) : panel.status({}),
       ]);
       if (usageResult.status !== "fulfilled") throw usageResult.reason || new Error("usage unavailable");
       data = usageResult.value;
+      panelCache.data = data;
       error = null;
       if (keysResult.status === "fulfilled") {
         const kj = keysResult.value;
         if (Array.isArray(kj.sessions)) {
           sessions = kj.sessions;
+          panelCache.sessions = sessions;
           renderSessions();
         }
         if (Array.isArray(kj.keys)) {
           keys = kj.keys;
           pins = kj.pins || {};
+          panelCache.keys = keys;
+          panelCache.pins = pins;
           // Re-render only when something the rows show has changed, so an open
           // Edit is not rebuilt by the 5-second poll.
           const sig = JSON.stringify([keys, pins, sessionId()]);
@@ -1452,6 +1463,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
         for (const [name, v] of Object.entries(slots)) {
           if (!v.tokenMax) v.tokenMax = tokenCap(name);
         }
+        panelCache.slots = slots;
+        panelCache.overflowActive = overflowActive;
       }
     } catch (e) {
       error = (e && e.message) || "unreachable";
@@ -1466,7 +1479,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   const timer = setInterval(refresh, refreshMs);
   onCleanup(() => { clearInterval(timer); clearTimeout(copyTimer); catalogAbort.abort(); });
   paint();
-  refresh();
+  refresh(true);
   return root;
 }
 
@@ -1508,13 +1521,20 @@ module.exports = {
       window.addEventListener('blur',publishFocus);
       window.addEventListener('focus',publishFocus);
 
-      // Proxy retry state for the pill: poll status over RPC once a second.
+      // Proxy retry state for the pill: poll status over RPC once a second,
+      // skipping a tick if the previous call hasn't finished yet so slow
+      // networks never pile up overlapping requests in the client queue.
+      let statusInFlight = false;
       const statusTimer = setInterval(async () => {
         publishFocus();
+        if (statusInFlight) return;
+        statusInFlight = true;
         try {
           setProxyStatus(await panel.status());
         } catch {
           setProxyStatus(null);
+        } finally {
+          statusInFlight = false;
         }
       }, 1000);
 

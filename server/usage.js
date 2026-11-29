@@ -73,8 +73,11 @@ function applyAdaptiveThinking(model) {
 async function setupScheduling(ctx, endpoint) {
   await ctx.rpc.register(schedulingRpc, { async control(command) {
     if (!["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname)) throw new Error("Session scheduling requires a local proxy");
+    // `connection: close` avoids reusing a pooled loopback socket right at
+    // Node's 5s keepAliveTimeout boundary (which matches the 5s focus renewal
+    // interval and otherwise surfaces sporadic ECONNRESET 500s).
     const response = await fetch(new URL('/admin/scheduling', endpoint), {
-      method:'POST', headers:{'x-prism-admin':'1','content-type':'application/json'}, body:JSON.stringify(command), redirect:'error', signal:AbortSignal.timeout(4000),
+      method:'POST', headers:{'x-prism-admin':'1','content-type':'application/json','connection':'close'}, body:JSON.stringify(command), redirect:'error', signal:AbortSignal.timeout(4000),
     });
     if (!response.ok) throw new Error(`Scheduling control returned HTTP ${response.status}`);
     return true;

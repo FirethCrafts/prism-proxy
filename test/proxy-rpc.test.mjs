@@ -118,3 +118,22 @@ test("there is no keysReveal RPC method", async (t) => {
   const { impl } = await loadProxyModule(t);
   assert.equal(impl.keysReveal, undefined, "key reveal must stay HTTP-only and loopback-restricted");
 });
+
+test("keysList RPC output contains no undefined fields (strict JSON schema)", async (t) => {
+  const { impl } = await loadProxyModule(t);
+  // Seed a live session entry with unset optional fields (heldBy/holdUntil/parentID)
+  // — the exact shape that triggered OpenCode's `rpc.invalid_output` 500.
+  globalThis.__prismSessionActivity.set("ses_json_check", {
+    last: Date.now(), active: 0, requests: 1, model: "claude-sonnet-5",
+  });
+  const keys = await impl.keysList({});
+  const walk = (val, path = "$") => {
+    if (val === undefined) assert.fail(`found undefined at ${path}`);
+    if (Array.isArray(val)) val.forEach((v, i) => walk(v, `${path}[${i}]`));
+    else if (val && typeof val === "object") {
+      for (const [k, v] of Object.entries(val)) walk(v, `${path}.${k}`);
+    }
+  };
+  walk(keys);
+  assert.ok(keys.sessions.some((s) => s.id === "ses_json_check"));
+});

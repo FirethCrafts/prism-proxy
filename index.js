@@ -1220,12 +1220,12 @@ function keysReport() {
       queued: queued.length, sending: Math.max(0, a.active - queued.length),
       next: !!queued[0] && lim.nextTicket === queued[0],
       wait: lim?.nextTicket && queued.includes(lim.nextTicket) ? lim.snapshot(now).wait : null,
-      background: queued[0]?.background ?? (a.active > 0 && a.background),
-      heldBy, holdUntil: holds.get(heldBy)?.until,
-      parentID: a.ancestors?.[0],
+      background: Boolean(queued[0]?.background ?? (a.active > 0 && a.background)),
+      heldBy: heldBy ?? null, holdUntil: holds.get(heldBy)?.until ?? null,
+      parentID: a.ancestors?.[0] ?? null,
       active: a.active,
       requests: a.requests,
-      model: a.model,
+      model: a.model ?? null,
       from: a.spilledFrom || null,
       idleMs: Math.max(0, now - a.last),
     });
@@ -2948,6 +2948,11 @@ export default {
     // call this first, keeps every later reload's RPC calls routed to the
     // original instance's real functions (and therefore its real state)
     // instead of a disconnected, always-empty reload-local copy.
+    // OpenCode's RPC output validator rejects `undefined` values inside nested
+    // objects with `rpc.invalid_output: Expected JSON value` (HTTP 500), unlike
+    // HTTP routes where `JSON.stringify` silently omits them. Round-tripping
+    // through JSON keeps the RPC responses strictly identical to the HTTP ones.
+    const jsonSafe = (value) => JSON.parse(JSON.stringify(value));
     const reporters = (globalThis.__prismReporters ||= { usageReport, statusReport, keysReport, applyKeysUpdate, runPing });
     try {
       if (ctx?.rpc?.register) {
@@ -2955,10 +2960,10 @@ export default {
           // The dispatcher always awaits the handler's return value (t(a).then(...)),
           // so a handler that returns a plain object instead of a Promise fails with
           // "t(a).then is not a function" — async here isn't optional.
-          usage: async () => reporters.usageReport(),
-          status: async () => reporters.statusReport(),
+          usage: async () => jsonSafe(reporters.usageReport()),
+          status: async () => jsonSafe(reporters.statusReport()),
           keysList: async () => {
-            try { return reporters.keysReport(); }
+            try { return jsonSafe(reporters.keysReport()); }
             catch (e) { log(`keysList RPC handler threw: ${e?.stack || e}`); throw e; }
           },
           keysUpdate: async (input, context) => {
@@ -2970,9 +2975,9 @@ export default {
               if (rejected) throw rejected;
               throw new Error(result.error);
             }
-            return reporters.keysReport();
+            return jsonSafe(reporters.keysReport());
           },
-          ping: (input) => reporters.runPing(input || {}),
+          ping: async (input) => jsonSafe(await reporters.runPing(input || {})),
         });
       }
     } catch (e) {
