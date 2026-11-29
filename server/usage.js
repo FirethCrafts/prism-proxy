@@ -116,9 +116,26 @@ async function setupScheduling(ctx, endpoint) {
       if (!info?.parentID || info.fork || info.parentID === sessionID || ancestors.includes(info.parentID)) break;
       id = info.parentID;
       ancestors.push(id);
+      // Whether THIS session inherits from THIS specific ancestor depends on
+      // this session's own creation time against that ancestor's background
+      // window, so this check can never be skipped for the immediate parent.
       if (!inherited) {
         const periods = await ctx.storage.get(`background-turns:${id}`) || [];
         inherited = periods.some(p => p.start <= info.time.created && (p.open || info.time.created < p.end));
+      }
+      // Past the immediate parent, reuse an already-resolved ancestor's own
+      // family instead of continuing to walk the rest of the chain one level
+      // at a time from scratch: this turns an O(depth) walk, two awaited
+      // calls per level, into amortized O(1) once any ancestor in the chain
+      // has been resolved even once. Switching to a session deep in a
+      // subagent tree - common after a long session with many nested
+      // subagents - could otherwise take seconds, since this runs on every
+      // 'context' hook invocation for an uncached session, not just once ever.
+      if (families.has(id)) {
+        const cached = families.get(id);
+        ancestors.push(...cached.ancestors);
+        inherited = inherited || cached.inherited;
+        break;
       }
     }
     const value = {ancestors,inherited};
