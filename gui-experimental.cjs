@@ -18,6 +18,44 @@ const catalogRpc = { id: "prism.catalog", events: {}, methods: {
   sync: { input: { type: "object", additionalProperties: false }, output: { type: "array", items: { type: "string" } } },
 } };
 const schedulingRpc = { id:'prism.scheduling', events:{}, methods:{control:{input:{type:'object',required:['action','session'],properties:{action:{enum:['pause','resume','focus','unfocus']},session:{type:'string'},owner:{type:'string'}},additionalProperties:false},output:{type:'boolean'}}} };
+// Mirrors the server's ProxyRpc (index.js): usage, status, keysList, keysUpdate,
+// ping all go over this instead of raw fetch to 127.0.0.1, so the panel works
+// the same whether it's running alongside the proxy or on a different machine.
+// Deliberately absent here too: key reveal stays HTTP-only and loopback-restricted.
+const panelObj = { type: "object", additionalProperties: true };
+const panelRpc = { id: "prism.panel", events: {}, methods: {
+  usage: { input: panelObj, output: panelObj },
+  status: { input: panelObj, output: panelObj },
+  keysList: { input: panelObj, output: panelObj },
+  keysUpdate: {
+    input: panelObj,
+    output: panelObj,
+    errors: {
+      rejected: {
+        type: "object",
+        properties: { status: { type: "number" }, error: { type: "string" } },
+        required: ["status", "error"],
+        additionalProperties: false,
+      },
+    },
+  },
+  ping: { input: panelObj, output: panelObj },
+} };
+// RPC goes through ctx.client, which the docs say "changes after the server
+// restarts" - but a GUI setup() runs once per Desktop window, and an already
+// open window's ctx (captured once at setup time) was observed to stay dead
+// after a server-side reload/restart even though ctx.client is read fresh on
+// every call below; reopening the panel tab alone doesn't help either, since
+// that only reruns render(), not setup(). Falling back to the same raw HTTP
+// endpoints this RPC surface replaced keeps the panel working through that,
+// without requiring the user to reopen the app. RPC is still tried first and
+// is what actually lets the panel work with the proxy on a different machine.
+async function httpJson(url, opts) {
+  const r = await fetch(url, { cache: "no-store", ...opts });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+  return j;
+}
 
 // Live retry state from the proxy's /status, read by the composer pill. One
 // signal for every window, refreshed once a second.
@@ -135,7 +173,7 @@ function money(n) {
 
 const BORDER = "1px solid rgba(127,127,127,.18)";
 
-function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessionInfo, syncModels, control) {
+function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessionInfo, syncModels, control, panel) {
   const sessionId = () => {
     try { return typeof getSessionId === "function" ? getSessionId() : null; } catch { return null; }
   };
@@ -900,8 +938,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     waiting.style.cssText = "opacity:.6";
     pingOut.appendChild(waiting);
     try {
-      const r = await fetch(endpoint.replace(/\/usage\/?$/, "/ping"), { method: "POST", cache: "no-store" });
-      const j = await r.json();
+      const j = await panel.ping({});
       pingOut.textContent = "";
       const results = j.results || [];
       if (!results.length) {
@@ -1165,9 +1202,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   // key list, pins, and the note.
   async function saveKeys(payload) {
     try {
-      const r = await fetch(keysUrl, { method: "POST", cache: "no-store", body: JSON.stringify(payload) });
-      const j = await r.json();
-      if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+      const j = await panel.keysUpdate(payload);
       keys = j.keys || [];
       pins = j.pins || {};
       keySig = JSON.stringify([keys, pins, sessionId()]);
@@ -1358,16 +1393,18 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     inFlight = true;
     setRefreshing(true);
     try {
-      const [usageRes, statusRes, keysRes] = await Promise.all([
-        fetch(endpoint, { cache: "no-store" }),
-        fetch(endpoint.replace(/\/usage\/?$/, "/status"), { cache: "no-store" }).catch(() => null),
-        fetch(keysUrl, { cache: "no-store" }).catch(() => null),
+      // usage failing is fatal (shows "proxy offline"); status/keys failing is
+      // soft, same fault-tolerance as the raw fetches this replaced.
+      const [usageResult, statusResult, keysResult] = await Promise.allSettled([
+        panel.usage({}),
+        panel.status({}),
+        panel.keysList({}),
       ]);
-      if (!usageRes.ok) throw new Error("HTTP " + usageRes.status);
-      data = await usageRes.json();
+      if (usageResult.status !== "fulfilled") throw usageResult.reason || new Error("usage unavailable");
+      data = usageResult.value;
       error = null;
-      if (keysRes && keysRes.ok) {
-        const kj = await keysRes.json();
+      if (keysResult.status === "fulfilled") {
+        const kj = keysResult.value;
         if (Array.isArray(kj.sessions)) {
           sessions = kj.sessions;
           renderSessions();
@@ -1389,8 +1426,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       // caps so a model with no traffic yet still shows "0/6".
       slots = {};
       overflowActive = {};
-      if (statusRes && statusRes.ok) {
-        const s = await statusRes.json();
+      if (statusResult.status === "fulfilled") {
+        const s = statusResult.value;
         overflowActive = (s.overflow && s.overflow.active) || {};
         for (const [name, v] of Object.entries(s.models || {})) {
           slots[name] = { used: v.used || 0, max: v.max || 0, tokensUsed: v.tokensUsed || 0, tokenMax: v.tokenMax || 0 };
@@ -1430,12 +1467,28 @@ module.exports = {
   default: Plugin.define({
     i18n: { en: { title: "Prism usage", heading: "Usage" } },
     setup(ctx) {
+      // Only used now to build the key-reveal URL: that one route deliberately
+      // stays raw HTTP, loopback-restricted, and off the RPC surface, so it only
+      // ever works when the panel and the proxy share a machine. Everything else
+      // goes through RPC via panel below, which resolves through the session's
+      // own server instead of a hardcoded host, so it works the same whether the
+      // proxy is local or on another machine.
       const endpoint = (ctx.options && ctx.options.usageEndpoint) || "http://127.0.0.1:17334/usage";
       const refreshMs = Math.max(1000, Number(ctx.options && ctx.options.refreshMs) || 5000);
       const key = `${ctx.id}:usage`;
-      const statusUrl = endpoint.replace(/\/usage\/?$/, "/status");
       const owner = crypto.randomUUID();
       const control = (action,session) => ctx.client.rpc(schedulingRpc).control({action,session,owner});
+      const statusUrl = endpoint.replace(/\/usage\/?$/, "/status");
+      const keysUrl = endpoint.replace(/\/usage\/?$/, "/keys");
+      const pingUrl = endpoint.replace(/\/usage\/?$/, "/ping");
+      const panel = {
+        usage: () => ctx.client.rpc(panelRpc).usage({}).catch(() => httpJson(endpoint)),
+        status: () => ctx.client.rpc(panelRpc).status({}).catch(() => httpJson(statusUrl)),
+        keysList: () => ctx.client.rpc(panelRpc).keysList({}).catch(() => httpJson(keysUrl)),
+        keysUpdate: (payload) => ctx.client.rpc(panelRpc).keysUpdate(payload || {})
+          .catch(() => httpJson(keysUrl, { method: "POST", body: JSON.stringify(payload || {}) })),
+        ping: (input) => ctx.client.rpc(panelRpc).ping(input || {}).catch(() => httpJson(pingUrl, { method: "POST" })),
+      };
       let lastFocus, renewed = 0;
       function publishFocus() {
         const id = document.hasFocus() && !document.hidden ? ctx.sessions?.current()?.id : null;
@@ -1448,12 +1501,11 @@ module.exports = {
       window.addEventListener('blur',publishFocus);
       window.addEventListener('focus',publishFocus);
 
-      // Proxy retry state for the pill: poll /status once a second.
+      // Proxy retry state for the pill: poll status over RPC once a second.
       const statusTimer = setInterval(async () => {
         publishFocus();
         try {
-          const r = await fetch(statusUrl, { cache: "no-store" });
-          setProxyStatus(r.ok ? await r.json() : null);
+          setProxyStatus(await panel.status());
         } catch {
           setProxyStatus(null);
         }
@@ -1517,7 +1569,7 @@ module.exports = {
           const s = ctx.sessions && ctx.sessions.current ? ctx.sessions.current() : null;
           const info = s && s.server && s.server.data && s.server.data.session && s.server.data.session.get(id);
           return info;
-        }, () => ctx.client.rpc(catalogRpc).sync({}), control),
+        }, () => ctx.client.rpc(catalogRpc).sync({}), control, panel),
       });
 
       ctx.add(MenuItem, () => ({

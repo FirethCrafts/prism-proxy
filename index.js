@@ -16,6 +16,20 @@
 //         retry-listen, raw http(s) sockets, streaming passthrough,
 //         global sliding-window limiter, key pool, 429 learn + retry,
 //         /healthz + /status + /usage.
+//
+// AGENT NOTE - do not run `opencode reload` or `opencode service restart`
+// after editing this file (or gui-experimental.cjs). OpenCode watches plugin
+// files and reloads them live on save; that path is graceful and keeps the
+// Desktop GUI panel's connection alive. A manual `opencode reload`/`service
+// restart` is a forceful, ungraceful path instead - it was confirmed to break
+// the already-open Desktop panel (it stops polling entirely and needs the
+// panel tab reopened, or in the worst case the whole app restarted, to
+// recover) even though the underlying code change was correct. Just edit the
+// file and let the automatic reload apply it; don't force a reload yourself.
+// (/admin/reload on this proxy's own HTTP port is a separate, narrower thing:
+// it only swaps this file's request-handling code and does not touch the
+// plugin's ctx.rpc registration at all, so it can't substitute for the above
+// and isn't needed either when the automatic plugin reload already applies.)
 
 import { createServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -1532,6 +1546,83 @@ function sessionRetryReport(now) {
   return out;
 }
 
+// Shared by GET /status and the RPC status method, so the Desktop panel sees
+// the same shape (live rate meters, overflow, recent errors, configured caps)
+// whichever transport reaches it over.
+function statusReport() {
+  const now = Date.now();
+  // Each key slot has its own windows. The account total is the per-key cap
+  // times the number of keys: usage is summed across slots, the cap is not.
+  const accountKeys = Math.max(1, keyPool.length);
+  const global = {};
+  for (const [name, lim] of globalLimiters) global[name] = lim.snapshot(now);
+  const models = {};
+  for (const lim of limiters.values()) {
+    const snap = lim.snapshot(now);
+    const cur = models[lim.model];
+    if (!cur) { models[lim.model] = { ...snap }; continue; }
+    cur.used += snap.used;
+    cur.tokensUsed += snap.tokensUsed;
+    cur.total += snap.total;
+    cur.throttled += snap.throttled;
+    cur.retries += snap.retries;
+    cur.shed += snap.shed;
+    cur.blockedMs = Math.max(cur.blockedMs, snap.blockedMs);
+  }
+  for (const [name, m] of Object.entries(models)) {
+    const cfg = LIMITS.get(name) || LIMIT_FALLBACK;
+    const tok = TOKEN_LIMITS.get(name) || TOKEN_FALLBACK;
+    m.max = cfg ? cfg.max * accountKeys : 0;
+    m.tokenMax = tok ? tok.max * accountKeys : 0;
+  }
+  return {
+    proxy: "prism-proxy",
+    instance: INSTANCE_ID,
+    upstream: UPSTREAM.href,
+    uptimeMs: now - PROXY_STATE.started,
+    active: PROXY_STATE.active,
+    queued: PROXY_STATE.queued,
+    requests: PROXY_STATE.requests,
+    retries429: PROXY_STATE.retries,
+    vision: {
+      enabled: VISION_ENABLED,
+      model: VISION_MODEL,
+      targets: VISION_TARGETS,
+      cachedCaptions: visionCache.size,
+    },
+    overflow: {
+      rules: Object.fromEntries([...OVERFLOW].map(([k, v]) => [k, `${v.to}:${v.maxWaitMs / 1000}s`])),
+      spills: Object.fromEntries(overflowStats),
+      // target -> spills in the last minute (count), how many are still running
+      // (inFlight) and which models they came from
+      active: overflowReport(now),
+    },
+    sessions: sessionRetryReport(now),
+    recentErrors,
+    retries5xx: PROXY_STATE.retries5xx || 0,
+    compaction: {
+      enabled: COMPACTION_ENABLED,
+      handoffModel: COMPACTION_MODEL,
+      minPromptChars: COMPACTION_MIN_CHARS,
+      handoffs: PROXY_STATE.compactionHandoffs || 0,
+    },
+    keys: accountKeys,
+    // Account totals: the per-key caps times the configured key count.
+    globalLimits: {
+      paceStartPercent: Math.round(GLOBAL_PACE_START * 10000) / 100,
+      requests: GLOBAL_LIMIT ? `${GLOBAL_LIMIT.max * accountKeys}/${GLOBAL_LIMIT.windowMs / 1000}s` : "off",
+      tokens: GLOBAL_TOKEN_LIMIT ? `${GLOBAL_TOKEN_LIMIT.max * accountKeys}/${GLOBAL_TOKEN_LIMIT.windowMs / 1000}s` : "off",
+    },
+    global,
+    limits: Object.fromEntries(
+      [...LIMITS].filter(([k]) => k !== "*").map(([k, v]) => [k, `${v.max * accountKeys}/${v.windowMs / 1000}s`])),
+    tokenLimits: Object.fromEntries(
+      [...TOKEN_LIMITS].filter(([k]) => k !== "*").map(([k, v]) => [k, `${v.max * accountKeys}/${v.windowMs / 1000}s`])),
+    models,
+    updated: now,
+  };
+}
+
 function upstreamRequest(target, opts) {
   const mod = target.protocol === "https:" ? httpsRequest : httpRequest;
   return mod({
@@ -1827,77 +1918,8 @@ async function handle(req, res) {
       { "cache-control": "no-store", "access-control-allow-origin": "*" });
   }
   if (req.method === "GET" && url.pathname === "/status") {
-    const now = Date.now();
-    // Each key slot has its own windows. The account total is the per-key cap
-    // times the number of keys: usage is summed across slots, the cap is not.
-    const accountKeys = Math.max(1, keyPool.length);
-    const global = {};
-    for (const [name, lim] of globalLimiters) global[name] = lim.snapshot(now);
-    const models = {};
-    for (const lim of limiters.values()) {
-      const snap = lim.snapshot(now);
-      const cur = models[lim.model];
-      if (!cur) { models[lim.model] = { ...snap }; continue; }
-      cur.used += snap.used;
-      cur.tokensUsed += snap.tokensUsed;
-      cur.total += snap.total;
-      cur.throttled += snap.throttled;
-      cur.retries += snap.retries;
-      cur.shed += snap.shed;
-      cur.blockedMs = Math.max(cur.blockedMs, snap.blockedMs);
-    }
-    for (const [name, m] of Object.entries(models)) {
-      const cfg = LIMITS.get(name) || LIMIT_FALLBACK;
-      const tok = TOKEN_LIMITS.get(name) || TOKEN_FALLBACK;
-      m.max = cfg ? cfg.max * accountKeys : 0;
-      m.tokenMax = tok ? tok.max * accountKeys : 0;
-    }
-    return send(res, 200, "application/json", JSON.stringify({
-      proxy: "prism-proxy",
-      instance: INSTANCE_ID,
-      upstream: UPSTREAM.href,
-      uptimeMs: now - PROXY_STATE.started,
-      active: PROXY_STATE.active,
-      queued: PROXY_STATE.queued,
-      requests: PROXY_STATE.requests,
-      retries429: PROXY_STATE.retries,
-      vision: {
-        enabled: VISION_ENABLED,
-        model: VISION_MODEL,
-        targets: VISION_TARGETS,
-        cachedCaptions: visionCache.size,
-      },
-      overflow: {
-        rules: Object.fromEntries([...OVERFLOW].map(([k, v]) => [k, `${v.to}:${v.maxWaitMs / 1000}s`])),
-        spills: Object.fromEntries(overflowStats),
-        // target -> spills in the last minute (count), how many are still running
-        // (inFlight) and which models they came from
-        active: overflowReport(now),
-      },
-      sessions: sessionRetryReport(now),
-      recentErrors,
-      retries5xx: PROXY_STATE.retries5xx || 0,
-      compaction: {
-        enabled: COMPACTION_ENABLED,
-        handoffModel: COMPACTION_MODEL,
-        minPromptChars: COMPACTION_MIN_CHARS,
-        handoffs: PROXY_STATE.compactionHandoffs || 0,
-      },
-      keys: accountKeys,
-      // Account totals: the per-key caps times the configured key count.
-      globalLimits: {
-        paceStartPercent: Math.round(GLOBAL_PACE_START * 10000) / 100,
-        requests: GLOBAL_LIMIT ? `${GLOBAL_LIMIT.max * accountKeys}/${GLOBAL_LIMIT.windowMs / 1000}s` : "off",
-        tokens: GLOBAL_TOKEN_LIMIT ? `${GLOBAL_TOKEN_LIMIT.max * accountKeys}/${GLOBAL_TOKEN_LIMIT.windowMs / 1000}s` : "off",
-      },
-      global,
-      limits: Object.fromEntries(
-        [...LIMITS].filter(([k]) => k !== "*").map(([k, v]) => [k, `${v.max * accountKeys}/${v.windowMs / 1000}s`])),
-      tokenLimits: Object.fromEntries(
-        [...TOKEN_LIMITS].filter(([k]) => k !== "*").map(([k, v]) => [k, `${v.max * accountKeys}/${v.windowMs / 1000}s`])),
-      models,
-      updated: now,
-    }, null, 2) + "\n", { "cache-control": "no-store", "access-control-allow-origin": "*" });
+    return send(res, 200, "application/json", JSON.stringify(statusReport(), null, 2) + "\n",
+      { "cache-control": "no-store", "access-control-allow-origin": "*" });
   }
 
   let body = await readBody(req);
@@ -2899,30 +2921,16 @@ export default {
     try {
       if (ctx?.rpc?.register) {
         await ctx.rpc.register(ProxyRpc, {
-          usage: () => usageReport(),
-          status: () => {
-            const now = Date.now();
-            const accountKeys = Math.max(1, keyPool.length);
-            const global = {};
-            for (const [name, lim] of globalLimiters) global[name] = lim.snapshot(now);
-            return {
-              proxy: "prism-proxy",
-              instance: INSTANCE_ID,
-              upstream: UPSTREAM.href,
-              uptimeMs: now - PROXY_STATE.started,
-              active: PROXY_STATE.active,
-              queued: PROXY_STATE.queued,
-              requests: PROXY_STATE.requests,
-              retries429: PROXY_STATE.retries,
-              retries5xx: PROXY_STATE.retries5xx || 0,
-              sessions: sessionRetryReport(now),
-              keys: accountKeys,
-              global: global,
-              updated: now,
-            };
+          // The dispatcher always awaits the handler's return value (t(a).then(...)),
+          // so a handler that returns a plain object instead of a Promise fails with
+          // "t(a).then is not a function" — async here isn't optional.
+          usage: async () => usageReport(),
+          status: async () => statusReport(),
+          keysList: async () => {
+            try { return keysReport(); }
+            catch (e) { log(`keysList RPC handler threw: ${e?.stack || e}`); throw e; }
           },
-          keysList: () => keysReport(),
-          keysUpdate: (input, context) => {
+          keysUpdate: async (input, context) => {
             const result = applyKeysUpdate(input || {});
             if (!result.ok) {
               // Declared error, so the panel receives { status, error } instead
