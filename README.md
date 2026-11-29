@@ -223,6 +223,95 @@ server, so the package must be installed on the Desktop machine too — with
 plugin's RPC on the session's own server, not a hard-coded `127.0.0.1`, so it
 works when the panel and the proxy are on different machines.
 
+## Upgrading from the split `prism-proxy` + `desktop-usage-panel` setup
+
+If your `opencode.json` still lists the old two-package setup — a server-only
+`prism-proxy` plugin plus a separate GUI-only `desktop-usage-panel` plugin —
+read this before touching anything else. The two packages have been merged
+into one, described above in "One plugin: server and panel", and the old
+layout is no longer maintained.
+
+**Old `opencode.json`** (two entries, two directories):
+
+```jsonc
+{
+  "plugins": [
+    { "package": "./plugins/prism-proxy" },
+    { "package": "./plugins/desktop-usage-panel" },
+  ],
+}
+```
+
+**New `opencode.json`** (one entry, one directory):
+
+```jsonc
+{
+  "plugins": [
+    { "package": "./plugins/prism", "options": { "proxy": true } },
+  ],
+}
+```
+
+### Steps
+
+1. Install the merged package (this repo) into a fresh directory, e.g.
+   `~/.config/opencode/plugins/prism`. Do not reuse the old
+   `prism-proxy`/`desktop-usage-panel` directories as-is — the merged package's
+   `index.js` and `gui-experimental.cjs` now live side by side and expect each
+   other's files (`server/usage.js`, `queue-policy.mjs`) next to them.
+2. Copy your state out of the **old `prism-proxy` directory** into the **new**
+   one, so the key pool and usage history survive the migration:
+   - `keys.json` (your real keys/pins — git-ignored, not in this repo)
+   - `.prism-usage.json` and `.prism-usage.jsonl` (usage history)
+   - `.prism-proxy.log`, if you care about old logs
+3. Delete the two old plugin entries from `opencode.json` and add the single
+   new one shown above. Set `"proxy": true` only on the machine that should run
+   the proxy/listener and hold `keys.json`; set `"proxy": false` on any other
+   machine that should only host the Desktop panel (see "One plugin: server
+   and panel" above for why this matters when the panel and proxy are on
+   different machines).
+4. Remove the old `./plugins/prism-proxy` and `./plugins/desktop-usage-panel`
+   directories once you've confirmed the new one works.
+
+### Why this migration needs a real restart, not just a reload
+
+This is the part that is easy to get wrong and silently miss: after this
+migration, run a genuine **`opencode service restart`** (a new OS process),
+not just `opencode reload` or a plugin hot-reload.
+
+The reason is a singleton quirk in how the proxy's HTTP listener and its RPC
+handlers connect to each other:
+
+- `startServer()` in `index.js` pins the *real* HTTP listener and all the
+  in-memory traffic state it accumulates (usage counters, key pool, session
+  scheduling) to `globalThis.__prismProxyServer` — a true singleton that is
+  created once per **process** and never re-created by a later reload.
+- `ctx.rpc.register`, on the other hand, reruns on **every** plugin reload.
+  Before this was fixed, each reload's RPC handlers were closures bound to
+  whichever module instance ran at reload time — which, after the very first
+  load, is disconnected from the original instance that actually owns the
+  listener and the real state. The panel would then show `0`/stale data
+  forever, because its RPC calls were silently reaching a dead, empty
+  instance instead of the live one.
+- The fix (`globalThis.__prismReporters`, set once by whichever instance first
+  runs `startServer()`) makes every later reload's RPC handlers delegate back
+  to the *original* instance's real functions and state, so reloads stay
+  correct **within an already-running process**.
+- What this fix cannot do is retroactively fix a process that is still
+  running the *old*, split two-package code. Moving from `prism-proxy` +
+  `desktop-usage-panel` to the merged `prism` package changes which files get
+  loaded and from where; the only way to guarantee the running OpenCode
+  process picks up the new merged package cleanly, with its RPC handlers and
+  its listener pointing at the same live instance, is to start a brand new
+  process via `opencode service restart`.
+
+In short: for routine edits to an already-migrated `prism` package, a normal
+file-watched reload is correct and a forced restart is unnecessary overhead —
+but for *this* migration specifically, treat the restart as a required step,
+not an optional one. Skipping it can leave you with a panel that looks
+upgraded (new UI, no errors) while still reading stale state from the old
+process.
+
 ## Files
 
 - `index.js` - the plugin: proxy, limiter, key pool, usage accounting, RPC surface
