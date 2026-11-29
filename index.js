@@ -231,7 +231,20 @@ const QUEUE_LOG_MS = 5000;
 // to an in-memory ring, so /usage can report 24h / 7d / 30d / all-time windows.
 // Records are pruned at 30 days; lifetime totals live in the JSON snapshot.
 const USAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
-const usage = { since: Date.now(), records: [], lifetime: {}, loaded: false };
+// Reused across reloads via globalThis, same as globalThis.__prismProxyServer
+// below: every one of these is plain module-level state otherwise, so without
+// this guard a reload creates a fresh, empty copy. The HTTP listener is kept
+// running through reloads and bound to whichever module instance first
+// created it, so real traffic keeps updating that instance's state forever;
+// anything that reads this state through a freshly re-registered RPC handler
+// from a later reload would otherwise see empty data even while the HTTP
+// endpoints answering the exact same question report real, growing numbers.
+function replaceArray(arr, next) {
+  arr.length = 0;
+  arr.push(...next);
+  return arr;
+}
+const usage = (globalThis.__prismUsage ||= { since: Date.now(), records: [], lifetime: {}, loaded: false });
 
 function loadUsage() {
   if (usage.loaded) return;
@@ -723,8 +736,8 @@ class ModelLimiter {
   }
 }
 
-const limiters = new Map();
-const globalLimiters = new Map();
+const limiters = (globalThis.__prismLimiters ||= new Map());
+const globalLimiters = (globalThis.__prismGlobalLimiters ||= new Map());
 
 function limiterFor(model, slot = 0) {
   if (!model) return null;
@@ -789,7 +802,7 @@ function afterReservation(lim, first, now) {
   return shadow;
 }
 
-const holds = new Map();
+const holds = (globalThis.__prismHolds ||= new Map());
 let focus = { session: null, until: 0 };
 const belongsTo = (t, id) => t.session === id || t.ancestors.includes(id);
 function refreshHolds(now) {
@@ -940,7 +953,7 @@ function parseOverflow(src) {
 }
 
 const OVERFLOW = parseOverflow(process.env.PRISM_PROXY_OVERFLOW || "");
-const overflowStats = new Map(); // from -> { to, count }
+const overflowStats = (globalThis.__prismOverflowStats ||= new Map()); // from -> { to, count }
 // Overflow traffic that is in flight right now: target -> { count, from: Set }.
 // The panel marks those models with a * while they are serving someone else's
 // requests.
@@ -1005,11 +1018,11 @@ const KEYS_FILE = process.env.PRISM_PROXY_KEYS_FILE ||
 const LEGACY_KEYS_FILE = path.join(HOME_DIR, ".prism-keys.json");
 const MAX_KEYS = 8;
 const CORS_HEADERS = { "cache-control": "no-store", "access-control-allow-origin": "*" };
-let keyPool = [];
+const keyPool = (globalThis.__prismKeyPool ||= []);
 let keyCursor = 0;
 // sessionId -> 1-based key slot. A session is glued to one key: its requests
 // follow that key's windows, and a second session on another key has its own.
-const sessionKeyPins = new Map();
+const sessionKeyPins = (globalThis.__prismSessionKeyPins ||= new Map());
 // A session counts toward its key's load only while it is live: seen within the
 // last half hour. Pins of sessions that stopped long ago must not push new ones
 // away from a key that is actually idle. Pins are forgotten after two weeks.
@@ -1017,7 +1030,7 @@ const SESSION_LIVE_MS = 30 * 60 * 1000;
 const SESSION_PIN_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 // sessionId -> { last, active, requests, model }. `last` is persisted so a
 // restart does not make every live session look dead.
-const sessionActivity = new Map();
+const sessionActivity = (globalThis.__prismSessionActivity ||= new Map());
 
 function touchSession(sid, model) {
   const a = sessionActivity.get(sid) || { last: 0, active: 0, requests: 0, model: null, spilledFrom: null };
@@ -1095,7 +1108,7 @@ function loadKeys() {
     }
   }
   const fromEnv = String(process.env.PRISM_PROXY_KEYS || "").split(",");
-  keyPool = [...new Set([...fromEnv, ...fromFile].map((k) => String(k || "").trim()).filter(Boolean))].slice(0, MAX_KEYS);
+  replaceArray(keyPool, [...new Set([...fromEnv, ...fromFile].map((k) => String(k || "").trim()).filter(Boolean))].slice(0, MAX_KEYS));
 
   if (migrate) {
     saveKeys();
@@ -1239,7 +1252,10 @@ const PING_TIMEOUT_MS = Number(process.env.PRISM_PROXY_PING_TIMEOUT_MS) || 30000
 // The slot wait shares the same deadline: a ping returns within PING_TIMEOUT_MS
 // whether it was waiting for a limiter slot or for the upstream reply.
 const PING_MAX_WAIT_MS = Math.min(Number(process.env.PRISM_PROXY_PING_WAIT_MS) || 180000, PING_TIMEOUT_MS);
-let lastAuthHeader = null; // most recent gateway credential seen on a real request
+// A reassigned primitive, unlike the Maps/arrays/objects above: wrapped in an
+// object so the globalThis guard can keep it in sync across reloads too,
+// since reassigning a destructured primitive wouldn't write back through.
+const authState = (globalThis.__prismAuthState ||= { lastAuthHeader: null }); // most recent gateway credential seen on a real request
 
 async function pingModel(model, auth, pingSlot = 0) {
   const started = Date.now();
@@ -1335,7 +1351,7 @@ const VISION_MODEL = process.env.PRISM_PROXY_VISION_MODEL || VISION_MODEL_DEFAUL
 const VISION_TARGETS = (process.env.PRISM_PROXY_VISION_TARGETS || VISION_TARGETS_DEFAULT)
   .split(",").map((s) => s.trim()).filter(Boolean);
 const VISION_PROMPT = process.env.PRISM_PROXY_VISION_PROMPT || VISION_PROMPT_DEFAULT;
-const visionCache = new Map();
+const visionCache = (globalThis.__prismVisionCache ||= new Map());
 
 // ---- compaction handling ---------------------------------------------------
 // Compaction is the one request whose failure kills the whole turn: OpenCode
@@ -1511,12 +1527,12 @@ async function visionHandoff(rawBody, model, auth, force = false, slot = 0, sess
 
 // ---- upstream plumbing -----------------------------------------------------
 
-const PROXY_STATE = { active: 0, queued: 0, started: Date.now(), requests: 0, retries: 0, retries5xx: 0 };
+const PROXY_STATE = (globalThis.__prismProxyState ||= { active: 0, queued: 0, started: Date.now(), requests: 0, retries: 0, retries5xx: 0 });
 
 // Live retry state per OpenCode session, for the composer pill. Keyed by the
 // x-opencode-session-id header OpenCode sends with every request.
-const sessionRetries = new Map();
-const recentErrors = [];
+const sessionRetries = (globalThis.__prismSessionRetries ||= new Map());
+const recentErrors = (globalThis.__prismRecentErrors ||= []);
 function recordHttpError(status, model, req) {
   if (!(status >= 400)) return;
   recentErrors.unshift({ at: Date.now(), status, model, sessionID: req.headers['x-opencode-session-id'] || req.headers['x-opencode-session'] || null });
@@ -1906,7 +1922,7 @@ async function handle(req, res) {
       : (process.env.PRISM_PROXY_PING_MODELS || PING_MODELS_DEFAULT.join(","))
         .split(",").map((s) => s.trim()).filter(Boolean);
 
-    if (req.headers.authorization) lastAuthHeader = req.headers.authorization;
+    if (req.headers.authorization) authState.lastAuthHeader = req.headers.authorization;
     log(`ping ${models.length} model(s) via POST /ping: ${models.join(" ")}`);
     const reply = await runPing({ models });
     log(`ping done: ${reply.results.map((r) => `${r.model}=${r.ok ? "ok" : r.skipped ? "skipped" : "fail"}`).join(" ")}`);
@@ -1961,7 +1977,7 @@ async function handle(req, res) {
   const sessionAct = sessionId ? touchSession(sessionId, model) : null;
   if (sessionAct) { sessionAct.active++; sessionAct.ancestors = policy.ancestors; sessionAct.background = policy.background; }
   try {
-    if (req.headers.authorization) lastAuthHeader = req.headers.authorization;
+    if (req.headers.authorization) authState.lastAuthHeader = req.headers.authorization;
     if (isChat) body = trimOldImages(body);
     if (isMessages && model) body = normalizeClaudeThinking(body, model);
     // Normal chat requests too: a body bigger than the model's context is refused
@@ -2677,7 +2693,7 @@ function sendJson(res, status, text, headers) {
 // HTTP handler forwards `status`, the RPC method throws with `error`.
 function applyKeysUpdate(body) {
   if (Array.isArray(body.keys)) {
-    keyPool = [...new Set(body.keys.map((k) => String(k).trim()).filter(Boolean))].slice(0, MAX_KEYS);
+    replaceArray(keyPool, [...new Set(body.keys.map((k) => String(k).trim()).filter(Boolean))].slice(0, MAX_KEYS));
   } else if (Number.isInteger(body.set) && typeof body.key === "string" && body.key.trim()) {
     // Address one slot directly, which is what the panel's Key 1 / Key 2
     // fields use.
@@ -2686,7 +2702,7 @@ function applyKeysUpdate(body) {
     const k = body.key.trim();
     while (keyPool.length < n) keyPool.push("");
     keyPool[n - 1] = k;
-    keyPool = keyPool.filter(Boolean).slice(0, MAX_KEYS);
+    replaceArray(keyPool, keyPool.filter(Boolean).slice(0, MAX_KEYS));
   } else if (body.pin && typeof body.pin.session === "string" && Number.isInteger(body.pin.key)) {
     const slot = body.pin.key;
     if (slot < 1 || slot > keyPool.length) {
@@ -2754,7 +2770,7 @@ async function runPing(config) {
     ? [...new Set(requested)]
     : (process.env.PRISM_PROXY_PING_MODELS || PING_MODELS_DEFAULT.join(","))
       .split(",").map((s) => s.trim()).filter(Boolean);
-  const auth = lastAuthHeader || null;
+  const auth = authState.lastAuthHeader || null;
   const results = await pingModels(models, auth);
   return { updated: Date.now(), prompt: PING_PROMPT, results };
 }
