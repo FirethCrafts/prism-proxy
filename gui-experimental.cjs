@@ -1384,10 +1384,17 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       (inputs.unknown ? ` · ${inputs.unknown.toLocaleString()} input tokens with unknown cache status` : "");
   }
 
-  const born = Date.now();
   let inFlight = false;
   async function refresh() {
-    if (!root.isConnected && Date.now() - born > 15000) { clearInterval(timer); return; }
+    // Skip fetching/painting into a detached DOM, but never permanently stop
+    // the timer over this: the panel registration below sets mobile.cached,
+    // so OpenCode keeps this instance around across tab switches instead of
+    // disposing it - root.isConnected legitimately goes false then true again
+    // as the user switches away and back. A timer killed here would never
+    // restart, silently freezing the panel at whatever it last showed with no
+    // error, for good, the next time the user reopens the tab. Only a real
+    // unmount should stop polling; that's onCleanup below, not this.
+    if (!root.isConnected) return;
     if (inFlight) return;
     if (Date.now() >= catalogDue) void syncCatalog();
     inFlight = true;
