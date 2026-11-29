@@ -2933,21 +2933,36 @@ export default {
   async setup(ctx) {
     // Registered before startServer's singleton check: the listener is reused
     // across reloads, so setup() returns early there, but the RPC surface must
-    // still exist on every load. OpenCode disposes the previous registration.
+    // still exist on every load. OpenCode disposes the previous registration -
+    // meaning ctx.rpc.register runs fresh on EVERY reload, unconditionally,
+    // unlike startServer() which early-returns once the real listener exists.
+    // A later reload's usageReport/keysReport/etc here are closures bound to
+    // THAT reload's own usage/keyPool/etc, which real traffic never touches,
+    // since the real listener (and the real state it accumulates into) belongs
+    // to whichever instance won startServer()'s singleton check, by then long
+    // in the past. Confirmed live: this is why the panel always saw zeros
+    // through RPC even after fixing the handlers to be async and persisting
+    // state behind globalThis - the registered closures themselves were from
+    // the wrong instance, not just reading from the wrong state. Delegating
+    // through globalThis.__prismReporters, set once by whichever instance
+    // call this first, keeps every later reload's RPC calls routed to the
+    // original instance's real functions (and therefore its real state)
+    // instead of a disconnected, always-empty reload-local copy.
+    const reporters = (globalThis.__prismReporters ||= { usageReport, statusReport, keysReport, applyKeysUpdate, runPing });
     try {
       if (ctx?.rpc?.register) {
         await ctx.rpc.register(ProxyRpc, {
           // The dispatcher always awaits the handler's return value (t(a).then(...)),
           // so a handler that returns a plain object instead of a Promise fails with
           // "t(a).then is not a function" — async here isn't optional.
-          usage: async () => usageReport(),
-          status: async () => statusReport(),
+          usage: async () => reporters.usageReport(),
+          status: async () => reporters.statusReport(),
           keysList: async () => {
-            try { return keysReport(); }
+            try { return reporters.keysReport(); }
             catch (e) { log(`keysList RPC handler threw: ${e?.stack || e}`); throw e; }
           },
           keysUpdate: async (input, context) => {
-            const result = applyKeysUpdate(input || {});
+            const result = reporters.applyKeysUpdate(input || {});
             if (!result.ok) {
               // Declared error, so the panel receives { status, error } instead
               // of an opaque transport failure.
@@ -2955,9 +2970,9 @@ export default {
               if (rejected) throw rejected;
               throw new Error(result.error);
             }
-            return keysReport();
+            return reporters.keysReport();
           },
-          ping: (input) => runPing(input || {}),
+          ping: (input) => reporters.runPing(input || {}),
         });
       }
     } catch (e) {
